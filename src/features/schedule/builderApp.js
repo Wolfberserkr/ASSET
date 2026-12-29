@@ -10,13 +10,14 @@ import { toPublished } from './publishShape.js';
 import E from './engine.js';
 import { orderFollowing, prevMonthOf, slotShifts } from './rowOrder.js';
 import { cellMap, diffMaps } from './scheduleDiff.js';
+import { backToWorkDays } from './backToWork.js';
 
 const DRAFT_KEY = 'schedule-builder-draft-v1';
 const SAVE_DELAY_MS = 1500;
 
 export function mount(rootEl, opts = {}) {
 const { initial = {}, storage, publish, unpublish, listPublished, getPublished, canUnpublish = false, download,
-  archive, logChanges, onWorkingMonth, onArchived } = opts;
+  archive, logChanges, userId = null, onWorkingMonth, onArchived } = opts;
 let DEAD = false;
 const LISTENERS = [];
 const on = (target, type, fn, o) => { target.addEventListener(type, fn, o); LISTENERS.push([target, type, fn, o]); };
@@ -170,7 +171,7 @@ function recordChanges(){
   const r=S.result; if(!r||!r.built) return;
   const key=monthKey(r), now=cellMap(toPublished(S)), base=S.auditBase;
   if(base&&base.key===key){ const cells=diffMaps(base.cells,now);
-    if(cells.length) (S.auditQueue=S.auditQueue||[]).push({client_id:newId(),year:r.year,month:r.month+1,kind:NEXT_KIND||'edit',after_publish:PUBLISHED.has(key),cells}); }
+    if(cells.length) (S.auditQueue=S.auditQueue||[]).push({client_id:newId(),year:r.year,month:r.month+1,by:userId,kind:NEXT_KIND||'edit',after_publish:PUBLISHED.has(key),cells}); }
   S.auditBase={key,cells:now}; NEXT_KIND=null;
 }
 const keepAudit=prev=>{ S.auditBase=prev.auditBase; S.auditQueue=prev.auditQueue; }; // undo must not rewind the log
@@ -179,10 +180,12 @@ async function afterSave(){
   const r=S.result;
   if(archive&&r&&r.built){ const d=toPublished(S), txt=JSON.stringify(d);
     if(txt!==LAST_ARCH){ try{ await archive(r.year,r.month+1,d); LAST_ARCH=txt; onArchived&&onArchived(); }catch(e){ /* retried on the next save */ } } }
-  const q=(S.auditQueue||[]).slice();
+  // the database stamps whoever sends an entry as its author, so each editor sends only their own.
+  // Entries without `by` were queued when only the Director's could be sent, so they are the supervisor's.
+  const q=(S.auditQueue||[]).filter(x=>x.by?x.by===userId:!canUnpublish);
   if(logChanges&&q.length&&!SENDING){ SENDING=true;
-    try{ await logChanges(q); const sent=new Set(q.map(x=>x.client_id)); S.auditQueue=(S.auditQueue||[]).filter(x=>!sent.has(x.client_id)); if(!DEAD) save(); }
-    catch(e){ /* stays queued; sent with the next save */ }
+    try{ await logChanges(q.map(({by,...row})=>row)); const sent=new Set(q.map(x=>x.client_id)); S.auditQueue=(S.auditQueue||[]).filter(x=>!sent.has(x.client_id)); if(!DEAD) save(); }
+    catch(e){ console.warn('Schedule change log not sent; it stays queued.',e); }
     finally{ SENDING=false; } }
 }
 // ---- undo history (last 50 actions, this page session)
@@ -375,7 +378,7 @@ $('hireAdd').addEventListener('click',async()=>{
   const n=r.grid.length, fixed=r.grid.map(row=>row.slice()); fixed.push(Array.from({length:D},(_,d)=>d<15?9:null));
   const ids=r.ids.concat([id]);
   const res=await runBuild({...nextInfo(r.year,r.month,ids),agents:n+1,extras:r.rows[1].map((x,i)=>x<0?i:-1).filter(x=>x>=0).concat([n]),fixed,absence:fixedFor(r.year,r.month,ids),
-    mustWork:mustWorkFor(r.year,r.month,ids),dbl:r.dbl||[],year:r.year,month:r.month,startHome:r.home[0].concat([4]),
+    mustWork:mustWorkFor(r.year,r.month,ids,r.prevStreak||S.prevStreak),dbl:r.dbl||[],year:r.year,month:r.month,startHome:r.home[0].concat([4]),
     prevLast:(r.prevLast||S.prevLast).concat([0]),prevStreak:(r.prevStreak||S.prevStreak).concat([0]),prevOff:(r.prevOff||S.prevOff||[]).concat([0]),
     maxRun:MAXRUN,offP1:(r.offTarget||S.off)[0],offP2:(r.offTarget||S.off)[1],seed:(Math.random()*1e9)|0,restarts:3,iters:150000}).promise;
   setBusy(false);
@@ -400,10 +403,9 @@ function nextInfo(y,m,ids){ // who is away / due back on the 1st of the followin
   ids=ids||S.ids; const ny=m===11?y+1:y, nm=(m+1)%12, ab=fixedFor(ny,nm,ids), mw=new Set(mustWorkFor(ny,nm,ids));
   return {nextAbs:ab.map(row=>row[0]||0), nextMust:ids.map((_,i)=>mw.has(i+':0')?1:0)};
 }
-function mustWorkFor(y,m,ids){ // return-to-work days in this month: agent must be on a shift
-  ids=ids||S.ids; const D=dim(y,m), out=[], ab=fixedFor(y,m,ids);
-  S.absences.forEach(a=>{ const i=ids.indexOf(a.id); if(i<0||!a.ret) return; for(let d=0;d<D;d++) if(iso(y,m,d+1)===a.ret&&!ab[i][d]) out.push(i+':'+d); });
-  return out;
+function mustWorkFor(y,m,ids,streak){ // return-to-work days in this month: agent must be on a shift (unless that would pass 5 days in a row)
+  ids=ids||S.ids;
+  return backToWorkDays({absences:S.absences,ids,y,m,days:dim(y,m),absent:fixedFor(y,m,ids),streak:streak||[],maxRun:MAXRUN});
 }
 // Apply absence changes to the current schedule on the affected days only (no rebuild).
 function applyAbsences(){
@@ -417,13 +419,18 @@ function applyAbsences(){
     else if(n&&o&&n!==o){ if(v===o){ g[i][d]=n; changed++; } }
     else if(!n&&o){ if(v===o){ g[i][d]=pick(i,d); changed++; } }
   }
-  mustWorkFor(r.year,r.month,r.ids).forEach(k=>{ const [i,d]=k.split(':').map(Number); if(!(g[i][d]>=1&&g[i][d]<=4)){ g[i][d]=pick(i,d); changed++; } });
-  r.absence=nw; r.mustWork=mustWorkFor(r.year,r.month,r.ids);
+  const must=mustWorkFor(r.year,r.month,r.ids,r.prevStreak||S.prevStreak);
+  must.forEach(k=>{ const [i,d]=k.split(':').map(Number); if(!(g[i][d]>=1&&g[i][d]<=4)){ g[i][d]=pick(i,d); changed++; } });
+  r.absence=nw; r.mustWork=must;
   if(S.result.dbl) S.result.dbl=S.result.dbl.filter(k=>{ const [i,d]=k.split(':').map(Number); return g[i][d]>=1&&g[i][d]<=4; });
   return changed;
 }
+function shortShifts(){ let n=0; const D=S.result.grid[0].length; for(let d=0;d<D;d++) for(const s of [1,2,3]) if(cover(d,s)<2) n++; return n; }
 function absChanged(label){
   const n=applyAbsences(); save(); absUI(); renderGrids();
+  // only these days changed, so shifts may now be short: say that a rebuild rebalances the month
+  const r=S.result, short=n&&r.built&&r.year===S.year&&r.month===S.month?shortShifts():0;
+  if(short){ $('msg').textContent=`${label} — ${n} day${n>1?'s':''} updated on the schedule, and ${short} shift${short>1?'s are':' is'} now short. When all absences are in, press Build schedule to rebalance ${MONTHS[r.month]} (hand edits stay put; for a change mid-month, set the kept days first), or use the suggested fixes.`; return; }
   $('msg').textContent=n?`${label} — ${n} day${n>1?'s':''} updated on the schedule. Check the suggested fixes for any short shift.`:`${label}.`;
 }
 function absUI(){
@@ -460,6 +467,7 @@ function check(){
     for(let s=1;s<=3;s++) if(c[s]!==2){cat.cover++; issues.push(`${M+1}/${d+1}: ${SNAME[s]} (${LBL[s]}) has ${c[s]} agent${c[s]===1?'':'s'}`);}
     if(c[4]&&[1,2,3].some(s=>c[s]<2)){cat.cover++; issues.push(`${M+1}/${d+1}: someone is on 18:00–03:00 while a main shift is short`);} }
   const suns=[]; for(let d=0;d<D;d++) if(new Date(Y,M,d+1).getDay()===0) suns.push(d);
+  const must=new Set(mustWorkFor(Y,M,r.ids,r.prevStreak||S.prevStreak)); // months saved before the 5-day exemption stored more
   g.forEach((row,i)=>{
     const nm=rName(i); const ne=[row.slice(0,15).includes(9),row.slice(15).includes(9)];
     const os=[row.slice(0,15).filter(x=>x===0).length, row.slice(15).filter(x=>x===0).length];
@@ -481,7 +489,7 @@ function check(){
       if(r.prevMustOff&&r.prevMustOff[i]&&WORK(n)){cat.run++;bad.add(i+':0');issues.push(`${nm}: must be off on the 1st after last month's double shift`);} }
     for(let d=0;d+1<D;d++){ const e=endOf(d), n=row[d+1];
       if(e!=null&&E.SH[n]&&24+E.SH[n][0]-e<11){cat.rest++;bad.add(i+':'+(d+1));issues.push(`${nm}: under 11 h rest between the ${d+1} and ${d+2}`);} }
-    (r.mustWork||[]).forEach(k=>{ const [a,d]=k.split(':').map(Number); if(a===i&&!(row[d]>=1&&row[d]<=4)){ cat.ret=(cat.ret||0)+1; bad.add(i+':'+d); issues.push(`${nm}: back to work on the ${d+1} but not on a shift`); } });
+    (r.mustWork||[]).filter(k=>must.has(k)).forEach(k=>{ const [a,d]=k.split(':').map(Number); if(a===i&&!(row[d]>=1&&row[d]<=4)){ cat.ret=(cat.ret||0)+1; bad.add(i+':'+d); issues.push(`${nm}: back to work on the ${d+1} but not on a shift`); } });
     let orun=((r.prevOff||S.prevOff||[])[i])??((r.prevLast||S.prevLast)[i]===0?1:0);
     for(let d=0;d<D;d++){ orun=row[d]===0?orun+1:0; if(orun>2){cat.orun++;bad.add(i+':'+d);issues.push(`${nm}: ${orun} days off in a row by the ${d+1} (max 2)`);} }
     let run=(r.prevStreak||S.prevStreak)[i]||0; const dbl=new Set(r.dbl||[]);
@@ -805,7 +813,7 @@ $('build').addEventListener('click',async()=>{
   dblKeep.forEach(k=>{ const [i,d]=k.split(':').map(Number); if(fixed[i]) fixed[i][d]=r0.grid[i][d]; });
   const ocKeep=same?(r0.oc||[]).filter(k=>{const [i,d]=k.split(':').map(Number); return fixed[i]&&fixed[i][d]!=null;}):[]; // call-in marks stay with their pinned cells
   const dsKeep=same?(r0.ds||[]).filter(k=>{const [i,d]=k.split(':').map(Number); return fixed[i]&&fixed[i][d]!=null;}):[];
-  const mustWork=mustWorkFor(cfg.year,cfg.month,cfg.ids);
+  const mustWork=mustWorkFor(cfg.year,cfg.month,cfg.ids,cfg.prevStreak);
   const extras=cfg.rows.map((x,i)=>x<0?i:-1).filter(x=>x>=0);
   let res;
   try{

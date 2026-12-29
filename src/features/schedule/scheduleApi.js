@@ -107,12 +107,18 @@ export async function saveMonth(year, month1to12, data) {
 
 // ---- change audit (written by any editor, read by the Director only — RLS) ----
 // rows: [{ client_id, year, month, kind, after_publish, cells }]; client_id makes retries safe.
+// A plain insert, not an upsert: ON CONFLICT also needs read access, which supervisors don't have.
 export async function logChanges(rows) {
   if (!rows.length) return;
-  const { error } = await supabase
-    .from('surveillance_schedule_changes')
-    .upsert(rows, { onConflict: 'client_id', ignoreDuplicates: true });
-  if (error) throw error;
+  const table = () => supabase.from('surveillance_schedule_changes');
+  const { error } = await table().insert(rows);
+  if (!error) return;
+  if (error.code !== '23505') throw error;
+  // some were already logged (a retry after a lost reply): send one by one and skip those
+  for (const row of rows) {
+    const { error: e } = await table().insert(row);
+    if (e && e.code !== '23505') throw e;
+  }
 }
 
 export async function listChanges(year, month1to12) {
