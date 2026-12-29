@@ -31,6 +31,7 @@ export default function ScheduleBuilder() {
   const rootRef = useRef(null)
   const [initial, setInitial] = useState(null) // { state, version } | { error }
   const isDirector = profile?.role === 'director'
+  const userId = profile?.id ?? null
 
   const [months, setMonths] = useState([])     // archive rows, newest first
   const [working, setWorking] = useState(null)  // { year, m1, built } — the month in the builder
@@ -73,11 +74,12 @@ export default function ScheduleBuilder() {
       canUnpublish: isDirector,
       archive: saveMonth,
       logChanges,
+      userId,
       onWorkingMonth,
       onArchived,
     })
     return () => { unmount(); el.innerHTML = '' }
-  }, [initial, isDirector, onWorkingMonth, onArchived])
+  }, [initial, isDirector, userId, onWorkingMonth, onArchived])
 
   const workKey = working ? keyOf(working.year, working.m1) : null
   const selKey = sel === WORK ? workKey : sel
